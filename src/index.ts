@@ -41,13 +41,13 @@ import {
 // Load environment variables
 dotenv.config();
 
-// Environment validation
+// Environment validation - make SSH optional for testing
 const envVars = z
 	.object({
-		SSH_HOST: z.string(),
-		SSH_USER: z.string(),
-		SSH_PRIVATE_KEY_PATH: z.string(),
-		RAILS_WORKING_DIR: z.string(),
+		SSH_HOST: z.string().optional(),
+		SSH_USER: z.string().optional(),
+		SSH_PRIVATE_KEY_PATH: z.string().optional(),
+		RAILS_WORKING_DIR: z.string().optional(),
 		PROJECT_NAME_AS_CONTEXT: z.string().optional(),
 		CODE_SNIPPET_FILE_DIRECTORY: z.string().optional(),
 	})
@@ -58,7 +58,22 @@ const sshRailsClient = new SSHRailsClient();
 const codeSnippetClient = new CodeSnippetClient(
 	envVars.CODE_SNIPPET_FILE_DIRECTORY,
 );
-// Removed: const mutationAnalysisClient = new MutationAnalysisClient(sshRailsClient);
+
+// Try to connect if SSH credentials are provided
+let sshConnected = false;
+if (envVars.SSH_HOST && envVars.SSH_USER && envVars.SSH_PRIVATE_KEY_PATH && envVars.RAILS_WORKING_DIR) {
+	try {
+		await sshRailsClient.connect({
+			host: envVars.SSH_HOST,
+			username: envVars.SSH_USER,
+			privateKeyPath: envVars.SSH_PRIVATE_KEY_PATH,
+			workingDir: envVars.RAILS_WORKING_DIR,
+		});
+		sshConnected = true;
+	} catch (error) {
+		console.error("SSH connection failed (continuing in limited mode):", error);
+	}
+}
 
 // Initialize server
 const server = new Server(
@@ -71,9 +86,9 @@ const server = new Server(
 			tools: {},
 			resources: {},
 		},
-		// Updated instructions for the new workflow
-		instructions: `This server allows you to prepare and execute Ruby code in a remote Rails environment via SSH using a four-step process:
-    
+		instructions: sshConnected
+			? `This server allows you to prepare and execute Ruby code in a remote Rails environment via SSH using a four-step process:
+      
       1. **Get All Code Snippets:** Use the 'getAllCodeSnippets' tool to get a list of all the available code snippets that may already exist to fulfill your request.
       
       2. **Get Code Snippet:** If any of the available code snippets seems promising, use 'getCodeSnippet' to get the code snippet & its metadata so you can confirm whether you want to use it.
@@ -85,14 +100,14 @@ const server = new Server(
           *   For **mutating** queries (verified as 'mutate' type during preparation), FIRST **confirm with the user** that they have reviewed the code in the opened file and explicitly approve execution. THEN, use the **DANGEROUS** 'executeCodeSnippetMutate' tool, providing the 'uri'. This tool executes the code *directly* without further checks.
 
       Always ensure 'puts' is used in your Ruby code if you want to see the output of the code snippet execution.
-      `,
+      `
+			: `This server is running in limited mode without SSH connection. Only prepare and resource operations are available. Full functionality requires SSH connection to a Rails server.`,
 	},
 );
 
 // Tool implementations
 server.setRequestHandler(ListToolsRequestSchema, async () => ({
 	tools: [
-		// List new tools
 		prepareCodeSnippetToolDefinition,
 		executeCodeSnippetReadOnlyToolDefinition,
 		executeCodeSnippetMutateToolDefinition,
@@ -110,6 +125,9 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 			return prepareCodeSnippet(args as unknown as PrepareCodeSnippetArgs, codeSnippetClient);
 
 		case executeCodeSnippetReadOnlyToolDefinition.name:
+			if (!sshConnected) {
+				throw new Error("SSH connection required for executing code snippets. Please configure SSH environment variables.");
+			}
 			return executeCodeSnippetReadOnly(
 				args as unknown as ExecuteCodeSnippetReadOnlyArgs,
 				sshRailsClient,
@@ -117,6 +135,9 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 			);
 
 		case executeCodeSnippetMutateToolDefinition.name:
+			if (!sshConnected) {
+				throw new Error("SSH connection required for executing code snippets. Please configure SSH environment variables.");
+			}
 			return executeCodeSnippetMutate(
 				args as unknown as ExecuteCodeSnippetMutateArgs,
 				sshRailsClient,
@@ -138,10 +159,8 @@ server.setRequestHandler(ListResourcesRequestSchema, async () => {
 	const snippetsMap = await codeSnippetClient.getSnippets();
 	return {
 		resources: Array.from(snippetsMap.values()).map((snippet) => ({
-			// URI is already file://<path> from client
 			uri: `file://${snippet.filePath}`,
-			// Use snippet.name which is the user-provided name
-			name: `CodeSnippet: ${snippet.name} (${snippet.type})`, // Include type in name
+			name: `CodeSnippet: ${snippet.name} (${snippet.type})`,
 			description: snippet.description,
 		})),
 	};
@@ -149,7 +168,6 @@ server.setRequestHandler(ListResourcesRequestSchema, async () => {
 
 server.setRequestHandler(ReadResourceRequestSchema, async (request) => {
 	const filePath = request.params.uri.replace("file://", "");
-	// Extract ID (code_snippet_<name>) from the filename
 	const id = path.parse(filePath).name;
 
 	if (!id || !id.startsWith("code_snippet_")) {
@@ -158,19 +176,17 @@ server.setRequestHandler(ReadResourceRequestSchema, async (request) => {
 
 	try {
 		const snippet = await codeSnippetClient.getCodeSnippet(id);
-		// Return the actual *code* content for review, not the whole snippet JSON
 		return {
 			contents: [
 				{
 					uri: request.params.uri,
-					// Return the Ruby code string
 					text: snippet.code,
 				},
 			],
 		};
 	} catch (error) {
 		const errorMessage = error instanceof Error ? error.message : String(error);
-		if (errorMessage.includes("not found")) { // Simplified check
+		if (errorMessage.includes("not found")) {
 			throw new Error(`Resource not found: ${request.params.uri}`);
 		} else {
 			console.error(`Error reading resource ${request.params.uri}:`, error);
@@ -182,15 +198,9 @@ server.setRequestHandler(ReadResourceRequestSchema, async (request) => {
 // Start server
 async function main() {
 	try {
-		await sshRailsClient.connect({
-			host: envVars.SSH_HOST,
-			username: envVars.SSH_USER,
-			privateKeyPath: envVars.SSH_PRIVATE_KEY_PATH,
-			workingDir: envVars.RAILS_WORKING_DIR,
-		});
 		const transport = new StdioServerTransport();
 		await server.connect(transport);
-		console.error("SSH Rails Runner MCP Server (v0.2.0) running"); // Updated log
+		console.error("SSH Rails Runner MCP Server (v0.2.0) running" + (sshConnected ? "" : " (limited mode)"));
 	} catch (error) {
 		console.error("Failed to start server:", error);
 		process.exit(1);
